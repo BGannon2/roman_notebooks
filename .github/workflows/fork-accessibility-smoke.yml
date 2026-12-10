@@ -142,6 +142,17 @@ jobs:
             ))
 
 
+        def is_copilot(actor):
+            # GitHub accepts copilot-swe-agent[bot] when assigning but may return
+            # the public bot login, "Copilot", in REST assignee and PR payloads.
+            return actor.get("type") == "Bot" and (
+                actor.get("id") == 198982749
+                or str(actor.get("login", "")).lower() in {
+                    "copilot", "copilot-swe-agent", "copilot-swe-agent[bot]",
+                }
+            )
+
+
         def main():
             if not re.fullmatch(r"[0-9a-f]{64}", batch):
                 raise SystemExit("No valid batch fingerprint; no Copilot assignment attempted.")
@@ -154,12 +165,12 @@ jobs:
             if issue.get("state") != "open" or marker not in body or "pull_request" in issue:
                 print("Tracker is not an open scanner issue; skipping Copilot.")
                 return
-            if assignment_marker in body or any(a.get("login") == agent for a in issue["assignees"]):
+            if assignment_marker in body or any(is_copilot(a) for a in issue["assignees"]):
                 print("Tracker already handed off or pending verification; no duplicate assignment.")
                 return
             pages = api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
             # Conservatively hold if a Copilot draft is already open, even if it has not linked back yet.
-            if any(pr["user"].get("login") == agent or pr["head"]["ref"].startswith("copilot/")
+            if any(is_copilot(pr["user"]) or pr["head"]["ref"].startswith("copilot/")
                    for page in pages for pr in page):
                 print("An open Copilot pull request already exists; updated tracker only.")
                 return
@@ -185,7 +196,7 @@ jobs:
                     ),
                 },
             })
-            if not any(a.get("login") == agent for a in result.get("assignees", [])):
+            if not any(is_copilot(a) for a in result.get("assignees", [])):
                 raise SystemExit("GitHub did not confirm the Copilot assignee. Claim retained for review.")
             print(f"Assigned tracker #{tracker_number} once; waiting for GitHub to open the draft PR.")
 
@@ -305,6 +316,17 @@ jobs:
             ))
 
 
+        def is_copilot(actor):
+            # GitHub accepts copilot-swe-agent[bot] when assigning but may return
+            # the public bot login, "Copilot", in REST assignee and PR payloads.
+            return actor.get("type") == "Bot" and (
+                actor.get("id") == 198982749
+                or str(actor.get("login", "")).lower() in {
+                    "copilot", "copilot-swe-agent", "copilot-swe-agent[bot]",
+                }
+            )
+
+
         def main():
             if not re.fullmatch(r"[0-9a-f]{64}", batch):
                 raise SystemExit("No valid batch fingerprint; no Copilot assignment attempted.")
@@ -317,12 +339,12 @@ jobs:
             if issue.get("state") != "open" or marker not in body or "pull_request" in issue:
                 print("Tracker is not an open scanner issue; skipping Copilot.")
                 return
-            if assignment_marker in body or any(a.get("login") == agent for a in issue["assignees"]):
+            if assignment_marker in body or any(is_copilot(a) for a in issue["assignees"]):
                 print("Tracker already handed off or pending verification; no duplicate assignment.")
                 return
             pages = api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
             # Conservatively hold if a Copilot draft is already open, even if it has not linked back yet.
-            if any(pr["user"].get("login") == agent or pr["head"]["ref"].startswith("copilot/")
+            if any(is_copilot(pr["user"]) or pr["head"]["ref"].startswith("copilot/")
                    for page in pages for pr in page):
                 print("An open Copilot pull request already exists; updated tracker only.")
                 return
@@ -348,7 +370,7 @@ jobs:
                     ),
                 },
             })
-            if not any(a.get("login") == agent for a in result.get("assignees", [])):
+            if not any(is_copilot(a) for a in result.get("assignees", [])):
                 raise SystemExit("GitHub did not confirm the Copilot assignee. Claim retained for review.")
             print(f"Assigned tracker #{tracker_number} once; waiting for GitHub to open the draft PR.")
 
@@ -356,10 +378,12 @@ jobs:
         if __name__ == "__main__":
             main()
         PYTHON
-    - name: Verify the same tracker survives two passes
+    - name: Verify two passes leave one tracker and one Copilot PR
       env:
+        GH_TOKEN: ${{ github.token }}
         FIRST: ${{ steps.first.outputs.tracker_number }}
         SECOND: ${{ steps.second.outputs.tracker_number }}
-      run: |-
+      run: |
         test -n "$FIRST" && test "$FIRST" = "$SECOND"
-        printf "One tracker across both passes: #%s\n" "$FIRST"
+        gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" |
+          jq -se '[.[][] | select(.user.type == "Bot" and (.user.id == 198982749 or (.user.login | ascii_downcase) == "copilot"))] | if length == 1 then .[0].html_url else error("Expected exactly one Copilot PR") end'
