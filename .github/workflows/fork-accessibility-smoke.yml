@@ -386,4 +386,4 @@ jobs:
       run: |
         test -n "$FIRST" && test "$FIRST" = "$SECOND"
         gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" |
-          jq -se '[.[][] | select(.user.type == "Bot" and (.user.id == 198982749 or (.user.login | ascii_downcase) == "copilot"))] | if length == 1 then .[0].html_url else error("Expected exactly one Copilot PR") end'
+          jq -se '[.[][] | select((.head.ref | startswith("copilot/")) or (.user.type == "Bot" and (.user.id == 198982749 or (.user.login | ascii_downcase) == "copilot")))] | if length == 1 then .[0].html_url else error("Expected exactly one Copilot PR") end'
