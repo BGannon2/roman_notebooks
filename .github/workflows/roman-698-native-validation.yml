@@ -1,0 +1,72 @@
+name: Roman 698 isolated accessibility checks
+on:
+  push:
+    branches: [test/roman-site-a11y-native]
+permissions:
+  contents: read
+jobs:
+  render:
+    if: github.repository == 'BGannon2/roman_notebooks' && github.ref == 'refs/heads/test/roman-site-a11y-native'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: spacetelescope/roman_notebooks
+          ref: 3a5a140f64aad59bfefe9d000ce517a3fd8eaaa6
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Render Roman Jupyter Book
+        run: |
+          python -m pip install 'jupyter-book==1.0.4.post1'
+          jupyter-book build .
+          node scripts/test-roman-a11y.js
+      - name: Check rendered pages in Chromium with axe
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.49.1 axe-core@4.10.3
+          npx playwright install --with-deps chromium
+          python -m http.server --bind 127.0.0.1 --directory _build/html 8765 >/tmp/roman-698-web.log 2>&1 &
+          cat > roman-698-browser.cjs <<'END'
+          const assert = require('node:assert/strict');
+          const { chromium } = require('playwright');
+          (async()=>{
+            const browser = await chromium.launch();
+            try {
+              const page = await browser.newPage({viewport:{width:1400,height:900}});
+              await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort());
+              for (const url of ['/README.html','/notebooks/crds_reference_files/README.html']) {
+                await page.goto('http://127.0.0.1:8765'+url,{waitUntil:'domcontentloaded'});
+                assert.equal(await page.getByRole('navigation',{name:'Site home'}).count(),1);
+                const summary = page.locator('summary[aria-label="Subsections for CRDS Reference Files"]');
+                assert.equal(await summary.count(),1);
+                const cdp = await page.context().newCDPSession(page);
+                const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+                assert.equal(nodes.filter(n => !n.ignored && n.role?.value === 'DisclosureTriangle' &&
+                  n.name?.value === 'Subsections for CRDS Reference Files').length, 1);
+                const wasOpen = await summary.evaluate(e=>e.parentElement.open);
+                await summary.press('Enter');
+                assert.equal(await summary.evaluate(e=>e.parentElement.open), !wasOpen);
+                await summary.press('Space');
+                assert.equal(await summary.evaluate(e=>e.parentElement.open), wasOpen);
+                if (url.includes('crds_reference_files')) {
+                  const link = page.locator('.bd-article table a.reference').first();
+                  for (const [theme,color] of [['light','rgb(11, 81, 163)'],['dark','rgb(168, 204, 255)']]) {
+                    await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);
+                    assert.deepEqual(await link.evaluate(e=>[getComputedStyle(e).color,getComputedStyle(e).textDecorationLine]),[color,'underline']);
+                    await page.addScriptTag({path:require.resolve('axe-core/axe.min.js')});
+                    const r = await page.evaluate(()=>axe.run('.bd-article table',{runOnly:['color-contrast']}));
+                    assert.equal(r.violations.length,0,JSON.stringify(r.violations.map(v=>v.nodes.map(n=>n.target))));
+                    console.log(theme, 'table contrast: no axe violations; passing checks:', r.passes.length);
+                  }
+                }
+                console.log(url,'site-home landmark and CRDS summary found');
+              }
+              await page.goto('http://127.0.0.1:8765/notebooks/catalog_database_access/catalog_database_access.html',{waitUntil:'domcontentloaded'});
+              assert.equal(await page.getByRole('img',{name:'Space Telescope Science Institute',exact:true}).count(),1);
+              console.log('Catalog notebook image accessible name found');
+            } finally {await browser.close();}
+          })().catch(err=>{console.error(err);process.exitCode=1});
+          END
+          node roman-698-browser.cjs
