@@ -41,7 +41,15 @@ jobs:
                 assert.equal(await page.getByRole('navigation',{name:'Site home'}).count(),1);
                 const summary = page.locator('summary[aria-label="Subsections for CRDS Reference Files"]');
                 assert.equal(await summary.count(),1);
-                assert.match(await summary.ariaSnapshot(), /Subsections for CRDS Reference Files/);
+                const cdp = await page.context().newCDPSession(page);
+                const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+                assert.equal(nodes.filter(n => !n.ignored && n.role?.value === 'DisclosureTriangle' &&
+                  n.name?.value === 'Subsections for CRDS Reference Files').length, 1);
+                const wasOpen = await summary.evaluate(e=>e.parentElement.open);
+                await summary.press('Enter');
+                assert.equal(await summary.evaluate(e=>e.parentElement.open), !wasOpen);
+                await summary.press('Space');
+                assert.equal(await summary.evaluate(e=>e.parentElement.open), wasOpen);
                 if (url.includes('crds_reference_files')) {
                   const link = page.locator('.bd-article table a.reference').first();
                   for (const [theme,color] of [['light','rgb(11, 81, 163)'],['dark','rgb(168, 204, 255)']]) {
@@ -55,6 +63,9 @@ jobs:
                 }
                 console.log(url,'site-home landmark and CRDS summary found');
               }
+              await page.goto('http://127.0.0.1:8765/notebooks/catalog_database_access/catalog_database_access.html',{waitUntil:'domcontentloaded'});
+              assert.equal(await page.getByRole('img',{name:'Space Telescope Science Institute',exact:true}).count(),1);
+              console.log('Catalog notebook image accessible name found');
             } finally {await browser.close();}
           })().catch(err=>{console.error(err);process.exitCode=1});
           END
