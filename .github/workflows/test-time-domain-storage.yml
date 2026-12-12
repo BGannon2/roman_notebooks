@@ -1,0 +1,201 @@
+name: Test Time Domain notebook storage (fork only)
+'on':
+  push:
+    branches: [test/time-domain-storage-worktree]
+    paths: ['.github/workflows/test-time-domain-storage.yml']
+permissions:
+  contents: read
+jobs:
+  time-domain:
+    if: github.repository == 'BGannon2/roman_notebooks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      NOTEBOOK_PATH: notebooks/time_domain_simulations/time_domain_simulations.ipynb
+      CRDS_SERVER_URL: https://roman-crds.stsci.edu
+      CRDS_CONTEXT: roman-edit
+      CRDS_PATH: /home/runner/crds_cache
+      JDAVIZ_SKIP_DISPLAY: 'true'
+    steps:
+      - name: Read exact Roman source from the failed run
+        uses: actions/checkout@v7
+        with:
+          repository: spacetelescope/roman_notebooks
+          ref: 37d1fef137850a2f7ee1200771c11126538c3be3
+          persist-credentials: false
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: ci-env
+          create-args: python=3.13 pip jupyter nbconvert
+          init-shell: bash
+      - name: Seed local-only storage and declare the GIF
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git init --bare "$RUNNER_TEMP/roman-storage.git"
+          git fetch --no-tags https://github.com/spacetelescope/roman_notebooks.git 2f2d2f3 || git fetch --no-tags https://github.com/spacetelescope/roman_notebooks.git refs/heads/gh-storage
+          git push "$RUNNER_TEMP/roman-storage.git" FETCH_HEAD:refs/heads/gh-storage
+          git remote set-url origin "$RUNNER_TEMP/roman-storage.git"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ['NOTEBOOK_PATH'])
+          notebook = json.loads(p.read_text())
+          notebook['metadata']['ci_publish_assets'] = ['sn1a.gif']
+          p.write_text(json.dumps(notebook, ensure_ascii=False, indent=1) + '\n')
+          PY
+          git add -- "$NOTEBOOK_PATH"
+          git commit -m 'Declare the Time Domain GIF for storage'
+      - name: Execute Time Domain Simulations
+        run: |
+          python -m pip install -r "$(dirname "$NOTEBOOK_PATH")/requirements.txt"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import nbformat
+          from nbconvert.preprocessors import ExecutePreprocessor
+          p = Path(os.environ['NOTEBOOK_PATH'])
+          nb = nbformat.read(p, as_version=4)
+          ExecutePreprocessor(kernel_name='python3', timeout=None).preprocess(nb, {'metadata': {'path': str(p.parent.resolve())}})
+          nbformat.write(nb, p)
+          PY
+      - name: Save the executed notebook and GIF in the isolated worktree
+        run: |
+          set -euo pipefail
+          source_dir=$(pwd -P)
+          storage_ref=refs/heads/gh-storage
+          scratch=$(mktemp -d)
+          worktree=$scratch/storage
+          cleanup() {
+            if [ -e "$worktree/.git" ]; then
+              git worktree remove --force "$worktree"
+            fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+
+          # Only publish the notebook and its explicitly declared, tracked sibling images.
+          # In particular, don't collect the large intermediate data files a notebook may create.
+          python3 - "$NOTEBOOK_PATH" > "$scratch/paths" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          notebook = Path(sys.argv[1])
+          if notebook.is_absolute() or ".." in notebook.parts or notebook.suffix != ".ipynb":
+              sys.exit(f"Invalid notebook path: {notebook}")
+
+          def verify(path):
+              # Reject symlinks (including parents) and require a tracked regular file.
+              if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():
+                  sys.exit(f"Expected a regular output file: {path}")
+              subprocess.run(
+                  ["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", str(path)],
+                  check=True, stdout=subprocess.DEVNULL,
+              )
+
+          verify(notebook)
+          # Read the declarations from the checked-in notebook, not from generated output.
+          raw = subprocess.check_output(["git", "show", f"HEAD:{notebook}"])
+          assets = json.loads(raw).get("metadata", {}).get("ci_publish_assets", [])
+          if not isinstance(assets, list):
+              sys.exit("metadata.ci_publish_assets must be a list of image filenames")
+          files = [notebook]
+          for name in assets:
+              if not isinstance(name, str) or not re.fullmatch(
+                  r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:gif|png|jpe?g|webp)", name, re.I
+              ):
+                  sys.exit(f"Expected a sibling image filename in ci_publish_assets: {name!r}")
+              path = notebook.with_name(name)
+              verify(path)
+              files.append(path)
+          for path in dict.fromkeys(files):
+              sys.stdout.buffer.write(os.fsencode(path) + b"\0")
+          PY
+          mapfile -d '' -t files < "$scratch/paths"
+
+          # A separate worktree keeps generated outputs (like a modified GIF) from
+          # blocking a branch switch. Rebuild each attempt on the latest storage tip so
+          # parallel notebook jobs cannot overwrite each other's results.
+          for attempt in {1..5}; do
+            if [ "$attempt" -gt 1 ]; then
+              sleep "$((attempt * 2 + RANDOM % 3))"
+            fi
+            if git ls-remote --exit-code origin "$storage_ref" >/dev/null; then
+              if ! git fetch --no-tags origin "$storage_ref"; then
+                continue
+              fi
+              base=$(git rev-parse FETCH_HEAD)
+            else
+              result=$?
+              # git ls-remote returns 2 if the branch doesn't exist yet.
+              if [ "$result" -ne 2 ]; then
+                continue
+              fi
+              base=$(git commit-tree "$(git mktree </dev/null)" -m "Initialize notebook storage [skip ci]")
+            fi
+            git worktree add --detach "$worktree" "$base"
+            for path in "${files[@]}"; do
+              destination="$worktree/$path"
+              if [ "$(realpath -m -- "$destination")" != "$destination" ]; then
+                echo "Refusing to copy through a symlink: $path" >&2
+                exit 1
+              fi
+              mkdir -p -- "$(dirname -- "$destination")"
+              cp -- "$source_dir/$path" "$destination"
+            done
+            git -C "$worktree" --literal-pathspecs add -- "${files[@]}"
+            if git -C "$worktree" diff --cached --quiet; then
+              echo "No changes to publish for $NOTEBOOK_PATH"
+              exit 0
+            fi
+            git -C "$worktree" commit -m "Update executed notebook $NOTEBOOK_PATH [skip ci]"
+            if git -C "$worktree" push origin "HEAD:$storage_ref"; then
+              echo "Stored $NOTEBOOK_PATH and its declared images"
+              exit 0
+            fi
+            echo "Storage push failed on attempt $attempt; retrying from the latest branch tip"
+            git worktree remove --force "$worktree"
+          done
+          echo "Failed to store $NOTEBOOK_PATH after five attempts" >&2
+          exit 1
+      - name: Build and verify the page and GIF (no deployment)
+        run: |
+          book="$RUNNER_TEMP/roman-book"
+          git clone --branch gh-storage "$RUNNER_TEMP/roman-storage.git" "$book"
+          cmp "$NOTEBOOK_PATH" "$book/$NOTEBOOK_PATH"
+          cmp "$(dirname "$NOTEBOOK_PATH")/sn1a.gif" "$book/$(dirname "$NOTEBOOK_PATH")/sn1a.gif"
+          cp _config.yml _toc.yml "$book/"
+          python -m pip install 'jupyter-book<2.0'
+          jupyter-book build "$book"
+          export BOOK_HTML="$book/_build/html"
+          python - <<'PY'
+          import os
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+
+          root = Path(os.environ['BOOK_HTML'])
+          page = root / Path(os.environ['NOTEBOOK_PATH']).with_suffix('.html')
+          class Images(HTMLParser):
+              candidates = []
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'img':
+                      src = unquote(urlsplit(dict(attrs).get('src', '')).path)
+                      if Path(src).name == 'sn1a.gif':
+                          self.candidates.append(page.parent / src)
+          images = Images()
+          html = page.read_text()
+          assert 'Time Domain' in html
+          images.feed(html)
+          gif = Path(os.environ['NOTEBOOK_PATH']).with_name('sn1a.gif').read_bytes()
+          assert gif.startswith((b'GIF87a', b'GIF89a'))
+          assert any(p.is_file() and p.read_bytes() == gif for p in images.candidates)
+          print('Verified that the built Time Domain page renders the executed GIF byte for byte.')
+          PY
