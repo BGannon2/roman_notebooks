@@ -2,7 +2,7 @@ name: Shared Roman link check smoke (fork only)
 on:
   push:
     branches: [diagnostic/roman-link-runner]
-    paths: ['.github/workflows/roman-shared-link-smoke.yml']
+    paths: ['scripts/roman-shared-link-fixture.md']
 permissions:
   contents: read
 jobs:
