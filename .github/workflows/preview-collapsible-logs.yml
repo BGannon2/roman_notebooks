@@ -1,4 +1,4 @@
-name: Preview collapsible Time Domain logs (fork only)
+name: Publish collapsible Time Domain preview (fork only)
 on:
   push:
     branches: [demo/time-domain-collapsible-logs]
@@ -109,3 +109,23 @@ jobs:
           name: time-domain-collapsible-logs-preview
           path: preview/_build/html
           if-no-files-found: error
+      - name: Package the verified single-notebook site for Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: preview/_build/html
+
+  deploy-fork-preview:
+    if: github.repository == 'BGannon2/roman_notebooks' && github.ref == 'refs/heads/demo/time-domain-collapsible-logs'
+    needs: verify-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish the notebook preview
+        id: deployment
+        uses: actions/deploy-pages@v4
