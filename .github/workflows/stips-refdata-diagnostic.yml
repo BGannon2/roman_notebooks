@@ -1,0 +1,77 @@
+name: STIPS reference data diagnostic
+on:
+  push:
+    branches: [diagnostic/stips-refdata]
+    paths: [.github/workflows/stips-refdata-diagnostic.yml]
+permissions: {}
+jobs:
+  download-test:
+    if: github.repository == 'BGannon2/roman_notebooks'
+    # Same Ubuntu image family as the original hosted job, without the STScI runner group.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 70
+    steps:
+      - name: Stream STIPS reference archives without running the notebook
+        run: |
+          python3 -u - <<'PY'
+          import re
+          import signal
+          import time
+          from urllib.parse import urlsplit
+          from urllib.request import Request, urlopen
+
+          manifest_url = 'https://raw.githubusercontent.com/spacetelescope/roman_notebooks/4daac2addf635eeb382fca768ff4511503562e99/refdata_dependencies.yaml'
+          with urlopen(manifest_url, timeout=30) as response:
+              manifest = response.read(1048576).decode()
+          keys = {'stips', 'stpsf', 'pandeia_data', 'pandeia_psf', 'synphot'}
+          archive_list = []
+          group = ''
+          for line in manifest.splitlines():
+              if line.startswith(('remote_data:', 'other_variables:')):
+                  break
+              match = re.fullmatch(r'  ([a-z_]+):', line)
+              if match:
+                  group = match[1]
+              match = re.fullmatch(r'\s+- (https://\S+)\s*', line)
+              if match and group in keys:
+                  archive_list.append((group, match[1]))
+          assert len(archive_list) == 13 and {k for k, u in archive_list} == keys
+
+          def deadline(*args):
+              raise TimeoutError('25-minute per-archive deadline')
+
+          signal.signal(signal.SIGALRM, deadline)
+          failed = []
+          for index, (group, url) in enumerate(archive_list, 1):
+              label = f'{index}/13 {group}: {urlsplit(url).path.rsplit("/", 1)[-1]}'
+              count = 0
+              start = last = time.monotonic()
+              print(f'START {label}')
+              signal.alarm(1500)
+              try:
+                  # Match the original 300-second read timeout; add a total deadline.
+                  request = Request(url, headers={'Accept-Encoding': 'identity'})
+                  with urlopen(request, timeout=300) as response:
+                      expected = response.headers.get('Content-Length')
+                      content_type = response.headers.get_content_type()
+                      if response.status != 200 or content_type in {'text/html', 'application/json'}:
+                          raise RuntimeError(f'Unexpected response: HTTP {response.status} {content_type}')
+                      print(f'HEADERS {label} bytes={expected or "unknown"} type={content_type}')
+                      # Read the complete body; never write or extract multi-GB archives.
+                      while block := response.read1(1024 * 1024):
+                          count += len(block)
+                          now = time.monotonic()
+                          if now - last >= 15:
+                              print(f'PROGRESS {label} bytes={count} elapsed={now-start:.1f}s')
+                              last = now
+                      if not count or (expected is not None and count != int(expected)):
+                          raise RuntimeError(f'Incomplete response: {count}/{expected} bytes')
+                  print(f'PASS {label} bytes={count} elapsed={time.monotonic()-start:.1f}s')
+              except Exception as error:
+                  failed.append(label)
+                  print(f'FAIL {label} bytes={count} elapsed={time.monotonic()-start:.1f}s {type(error).__name__}: {error}')
+              finally:
+                  signal.alarm(0)
+          print(f'RESULT {13-len(failed)}/13 passed; failures={failed}')
+          raise SystemExit(bool(failed))
+          PY
