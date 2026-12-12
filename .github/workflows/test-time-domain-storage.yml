@@ -63,6 +63,8 @@ jobs:
           nbformat.write(nb, p)
           PY
       - name: Save the executed notebook and GIF in the isolated worktree
+        # Run storage without a login-shell exit hook, as in the shared workflow.
+        shell: bash
         run: |
           set -euo pipefail
           source_dir=$(pwd -P)
