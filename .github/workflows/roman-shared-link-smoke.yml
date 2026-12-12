@@ -1,0 +1,25 @@
+name: Shared Roman link check smoke (fork only)
+on:
+  push:
+    branches: [diagnostic/roman-link-runner]
+    paths: ['.github/workflows/roman-shared-link-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  notebook-ci:
+    if: github.repository == 'BGannon2/roman_notebooks'
+    uses: BGannon2/notebook-ci-actions/.github/workflows/notebook-ci-unified.yml@cf2503a3ab629ac8d1b9ef7e9112ff790c7fe348
+    with:
+      execution-mode: pr
+      python-version: '3.13'
+      enable-link-check: true
+      pr-link-verify-transport: true
+      enable-pep8: false
+      enable-validation: false
+      enable-security: false
+      enable-execution: false
+      enable-storage: false
+      enable-html-build: false
+      enable-a11y-nb-check: false
+      enable-a11y-html-check: false
+      enable-a11y-copilot: false
