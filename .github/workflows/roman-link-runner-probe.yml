@@ -1,0 +1,102 @@
+name: Roman link runner probe (fork only)
+on:
+  push:
+    branches: [diagnostic/roman-link-runner]
+    paths: ['.github/workflows/roman-link-runner-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'BGannon2/roman_notebooks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Prepare exact URL fixture
+        run: |
+          cat > urls.txt <<'URLS'
+          https://outerspace.stsci.edu/spaces/PANSTARRS/pages/298812351/PS1+Source+extraction+and+catalogs
+          https://outerspace.stsci.edu/spaces/PANSTARRS/pages/298812369/How+to+separate+stars+and+galaxies#Howtoseparatestarsandgalaxies-PSF-Kron
+          https://outerspace.stsci.edu/spaces/PANSTARRS/pages/442401036/PS1+Migration+guide+from+legacy+TAP+CASJobs+to+TAP+on+Postgres
+          https://roman-docs.stsci.edu/data-handbook/roman-wfi-data-pipelines
+          https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Level4
+          https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Level4-ExtractedDataLevel4
+          https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products
+          https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Table-L1L2-ComponentsTableofL1andL2RootNameComponents
+          https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/prompt-products
+          https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation
+          https://stev.oapd.inaf.it/cgi-bin/cmd
+          https://outerspace.stsci.edu/spaces/PANSTARRS/pages/298812369/How+to+Separate+Stars+and+Galaxies#HowtoSeparateStarsandGalaxies-PSF-Kron
+          https://stev.oapd.inaf.it/cgi-bin/cmd/
+          URLS
+          sed 's/.*/<\0>/' urls.txt > links.md
+          curl --version | head -1
+      - name: Compare strict system curl and check HTML fragments
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urldefrag, unquote
+          import subprocess, tempfile
+
+          class Anchors(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.targets = set()
+              def handle_starttag(self, tag, attrs):
+                  self.targets.update(value for key, value in attrs
+                                      if key in ("id", "name") and value)
+
+          with tempfile.TemporaryDirectory() as directory:
+              results = {}
+              for original in Path("urls.txt").read_text().splitlines():
+                  url, fragment = urldefrag(original)
+                  if url not in results:
+                      body = Path(directory) / str(len(results))
+                      r = subprocess.run(
+                          ["curl", "--silent", "--show-error", "--location",
+                           "--connect-timeout", "5", "--max-time", "12",
+                           "--output", str(body), "--write-out",
+                           "HTTP=%{http_code} TLS=%{ssl_verify_result} END=%{url_effective}", url],
+                          text=True, capture_output=True,
+                      )
+                      parser = Anchors()
+                      if body.is_file() and r.stdout.startswith("HTTP=200 "):
+                          parser.feed(body.read_text(errors="replace"))
+                      results[url] = (r, parser.targets)
+                  r, targets = results[url]
+                  marker = f" fragment_present={unquote(fragment) in targets}" if fragment else ""
+                  print(f"{original} | curl_exit={r.returncode} {r.stdout}{marker} | {r.stderr.strip()}")
+          PY
+      - name: Reproduce Lychee request with the current PR options
+        id: baseline
+        uses: lycheeverse/lychee-action@v2
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --no-progress --scheme http --scheme https --method get
+            --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36"
+            --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms
+            --max-retries 3 --accept "100..=103,200..=299,403,405" links.md
+          format: json
+          checkbox: false
+          fail: false
+          failIfEmpty: false
+          jobSummary: false
+          output: baseline.json
+      - name: Print baseline outcomes and verify anchor option exists
+        env:
+          BASELINE_EXIT: ${{ steps.baseline.outputs.exit_code }}
+        run: |
+          echo "Lychee baseline exit: $BASELINE_EXIT"
+          "$RUNNER_TEMP/lychee/bin/lychee" --help | grep -A3 -- --include-fragments
+          python3 - <<'PY'
+          import json
+          with open("baseline.json") as f:
+              r = json.load(f)
+          print({k: r[k] for k in ("total", "successful", "errors", "timeouts")})
+          for map_name in ("error_map", "timeout_map"):
+              for entries in r[map_name].values():
+                  for e in entries:
+                      print(e["url"], e["status"])
+          PY
