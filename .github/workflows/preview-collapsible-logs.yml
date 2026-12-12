@@ -1,10 +1,11 @@
-name: Publish collapsible Time Domain preview (fork only)
+name: Publish scrollable Time Domain preview (fork only)
 on:
   push:
     branches: [demo/time-domain-collapsible-logs]
-    paths:
-      - '.github/workflows/preview-collapsible-logs.yml'
-      - 'notebooks/time_domain_simulations/time_domain_simulations.ipynb'
+    paths: ['notebooks/time_domain_simulations/time_domain_simulations.ipynb']
+concurrency:
+  group: fork-time-domain-preview
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -28,7 +29,7 @@ jobs:
           cp "$p/sn1a.gif" "preview/$p/"
           printf 'format: jb-book\nroot: notebooks/time_domain_simulations/time_domain_simulations\n' > preview/_toc.yml
           # The production run already computed these public outputs. This
-          # render-only test checks folding without repeating the simulation.
+          # render-only test checks scrolling without repeating the simulation.
           curl -fsSL --retry 2 "https://raw.githubusercontent.com/spacetelescope/roman_notebooks/edecdf02ce63db32eab25965dc90176b8f7c7475/$p/time_domain_simulations.ipynb" -o saved.ipynb
           python - <<'PY'
           import json
@@ -36,30 +37,30 @@ jobs:
           p = Path("notebooks/time_domain_simulations/time_domain_simulations.ipynb")
           source = json.loads(p.read_text())
           saved = json.loads(Path("saved.ipynb").read_text())
-          folded = []
+          scrollable = []
           plots = 0
           lines = 0
           for i, (a, b) in enumerate(zip(source["cells"], saved["cells"], strict=True)):
               assert (a["cell_type"], a["source"]) == (b["cell_type"], b["source"])
-              if "hide-output" in a["metadata"].get("tags", []):
+              if "scroll-output" in a["metadata"].get("tags", []):
                   outputs = b["outputs"]
                   assert outputs and all(o["output_type"] == "stream" for o in outputs)
                   lines += sum(len("".join(o["text"]).splitlines()) for o in outputs)
-                  folded.append(i)
+                  scrollable.append(i)
               plots += sum("image/png" in o.get("data", {}) for o in b.get("outputs", []))
               b["metadata"] = a["metadata"]
-          assert folded == [17, 19, 41, 45]
+          assert scrollable == [17, 19, 41, 45]
           assert plots == 4
           assert lines == 6844
           (Path("preview") / p).write_text(json.dumps(saved))
-          print(f"{len(folded)} log-only cells, {lines} log lines, {plots} untouched plots.")
+          print(f"{len(scrollable)} log-only cells, {lines} log lines, {plots} untouched plots.")
           PY
       - name: Build the notebook as Jupyter Book HTML
         run: |
           set -euo pipefail
           python -m pip install 'jupyter-book==1.0.4.post1' 'pydata-sphinx-theme==0.16.1'
           jupyter-book build preview
-      - name: Test disclosure controls and visible plots in Chromium
+      - name: Test scrolling and visible plots in Chromium
         run: |
           set -euo pipefail
           npm install --prefix "$RUNNER_TEMP/browser-check" playwright-core@1.56.1
@@ -80,24 +81,26 @@ jobs:
               await page.route(/^https?:\/\//, route => route.abort());
               const html = path.resolve('preview/_build/html/notebooks/time_domain_simulations/time_domain_simulations.html');
               await page.goto(pathToFileURL(html).href, {waitUntil:'load'});
-              const controls = page.locator('details.hide.below-input').filter({hasText:'Show code cell output'});
-              assert.equal(await controls.count(), 4);
-              for (const control of await controls.all()) {
-                assert.equal(await control.evaluate(el => el.open), false);
-                const logs = control.locator('.cell_output');
-                assert.equal(await logs.isVisible(), false);
-                await control.locator('summary').click();
-                assert.equal(await control.evaluate(el => el.open), true);
-                assert.equal(await logs.isVisible(), true);
-                assert.ok((await logs.textContent()).includes('INFO'));
-                await control.locator('summary').click();
-                assert.equal(await logs.isVisible(), false);
+              const logs = page.locator('.tag_scroll-output .cell_output');
+              assert.equal(await logs.count(), 4);
+              for (const log of await logs.all()) {
+                const dimensions = await log.evaluate(el => {
+                  const initial = el.scrollTop;
+                  el.scrollTop = 160;
+                  return {initial, after: el.scrollTop, height: el.clientHeight,
+                          content: el.scrollHeight, overflow: getComputedStyle(el).overflowY};
+                });
+                assert.equal(dimensions.initial, 0);
+                assert.ok(dimensions.after > 0);
+                assert.ok(dimensions.content > dimensions.height);
+                assert.ok(['auto', 'scroll'].includes(dimensions.overflow));
+                assert.ok((await log.textContent()).includes('INFO'));
               }
               const assets = await page.locator('article img[src*="_images/"]').evaluateAll(imgs =>
-                imgs.map(img => ({loaded: img.complete && img.naturalWidth > 0, src:img.getAttribute('src'), folded: Boolean(img.closest('details'))})));
-              assert.equal(assets.filter(a => a.src.endsWith('.png') && a.loaded && !a.folded).length, 4);
-              assert.equal(assets.filter(a => a.src.endsWith('sn1a.gif') && a.loaded && !a.folded).length, 1);
-              console.log('Four disclosure controls toggled; all four plots and the animated GIF are loaded and outside the folds.');
+                imgs.map(img => ({loaded: img.complete && img.naturalWidth > 0, src:img.getAttribute('src'), boxed: Boolean(img.closest('.tag_scroll-output'))})));
+              assert.equal(assets.filter(a => a.src.endsWith('.png') && a.loaded && !a.boxed).length, 4);
+              assert.equal(assets.filter(a => a.src.endsWith('sn1a.gif') && a.loaded && !a.boxed).length, 1);
+              console.log('All four log boxes scroll; four plots and the animated GIF load outside them.');
             } finally {
               await browser.close();
             }
@@ -106,7 +109,7 @@ jobs:
       - name: Preserve the rendered preview
         uses: actions/upload-artifact@v4
         with:
-          name: time-domain-collapsible-logs-preview
+          name: time-domain-scrollable-logs-preview
           path: preview/_build/html
           if-no-files-found: error
       - name: Package the verified single-notebook site for Pages
