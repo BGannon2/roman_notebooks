@@ -63,7 +63,7 @@ jobs:
       - name: Execute and verify the real science outputs
         working-directory: notebooks/measuring_galaxy_shapes
         run: |
-          python -m jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=600 --output "$RUNNER_TEMP/galaxy-executed.ipynb" measuring_galaxy_shapes.ipynb
+          python -m jupyter nbconvert --to notebook --execute --ExecutePreprocessor.kernel_name=python3 --ExecutePreprocessor.timeout=600 --output "$RUNNER_TEMP/galaxy-executed.ipynb" measuring_galaxy_shapes.ipynb
           python - <<'PY'
           import json
           import os
