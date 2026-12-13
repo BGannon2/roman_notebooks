@@ -1,0 +1,85 @@
+name: Galaxy Shapes without ancillary bundles (fork only)
+
+on:
+  push:
+    branches: [diagnostic/galaxy-shapes-no-bundles]
+    paths: [.github/workflows/galaxy-shapes-no-bundles.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cold-cache:
+    if: github.repository == 'BGannon2/roman_notebooks' && github.ref == 'refs/heads/diagnostic/galaxy-shapes-no-bundles'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - name: Check out the pinned Roman main revision
+        uses: actions/checkout@v7
+        with:
+          repository: spacetelescope/roman_notebooks
+          ref: 4e3de497b570f4365ad3a944af5e904707e4bf88
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Apply the one-notebook candidate and start with empty caches
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/galaxy-crds" "$RUNNER_TEMP/empty-stpsf"
+          echo "CRDS_PATH=$RUNNER_TEMP/galaxy-crds" >> "$GITHUB_ENV"
+          echo "STPSF_PATH=$RUNNER_TEMP/empty-stpsf" >> "$GITHUB_ENV"
+          echo "PYSYN_CDBS=$RUNNER_TEMP/nonexistent-synphot" >> "$GITHUB_ENV"
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("notebooks/measuring_galaxy_shapes/measuring_galaxy_shapes.ipynb")
+          nb = json.loads(path.read_text())
+          setup = next(c for c in nb["cells"] if c["cell_type"] == "code")
+          assert "ndd.install_files(packages=['stpsf', 'synphot'])" in "".join(setup["source"])
+          setup["source"] = [
+              "import notebook_data_dependencies as ndd\n", "\n",
+              "# Configure CRDS; the PSF and bandpass come from CRDS reference files.\n",
+              "ndd.setup_env({})",
+          ]
+          prose = next(c for c in nb["cells"] if "".join(c["source"]).startswith("## Reference Data"))
+          prose["source"] = [
+              "## Reference Data\n", "\n",
+              "This notebook retrieves the PSF and photometric calibration from CRDS when needed. "
+              "It does not require separate STPSF or Synphot reference-data downloads.\n", "\n",
+              "For local setup, see the [local installation instructions](../../markdown/local-run.md).",
+          ]
+          path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n")
+          PY
+          git diff --check
+      - name: Install the unchanged notebook requirements
+        run: |
+          python -m pip install -e . -r notebooks/measuring_galaxy_shapes/requirements.txt nbval nbconvert ipykernel
+      - name: Validate only Measuring Galaxy Shapes
+        run: |
+          python -m pytest --nbval --current-env --nbval-cell-timeout=600 notebooks/measuring_galaxy_shapes/measuring_galaxy_shapes.ipynb
+      - name: Execute and verify the real science outputs
+        working-directory: notebooks/measuring_galaxy_shapes
+        run: |
+          python -m jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=600 --output "$RUNNER_TEMP/galaxy-executed.ipynb" measuring_galaxy_shapes.ipynb
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          nb = json.loads((Path(os.environ["RUNNER_TEMP"]) / "galaxy-executed.ipynb").read_text())
+          def stream(cell):
+              return "".join("".join(out["text"]) for out in cell.get("outputs", []) if out["output_type"] == "stream")
+          text = "\n".join(map(stream, nb["cells"]))
+          assert "F129" in text and "WFI01" in text, text
+          assert re.search(r"Number of sources: [1-9][\d,]*", text), text
+          assert "ePSF array shape:" in text, text
+          flux = float(re.search(r"Source flux: ([\d.]+)", text).group(1))
+          assert abs(flux - 0.14477) < 0.001, flux
+          assert "Old fit:" in text and "New fit:" in text, text
+          assert not any(Path(os.environ["STPSF_PATH"]).iterdir())
+          assert not Path(os.environ["PYSYN_CDBS"]).exists()
+          print(f"Verified F129/WFI01, MAST catalog, CRDS ePSF and PHOTOM, source flux {flux:.5f}, and both Sersic fits.")
+          PY
